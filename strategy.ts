@@ -1,12 +1,12 @@
 import type { Bot, OrderInput } from './vendor/makefun-bot.ts'
 
 export const params = {
-  window: 32, breadth: 7, flow: 3, minimum: 9, maximum: 55,
-  share: 0.19, step: 1.8, harvest: 1.55, trail: 0.23, stall: 160,
-  stop: 0.27, cooldown: 400, dominance: 0.48, ratio: 1.7,
+  breadth: 5, minimum: 1, maximum: 55, maxAge: 180, dip: 4,
+  share: 0.36, step: 0, harvest: 2, trail: 0.27, stall: 100,
+  stop: 0.27, dominance: 0.6, slip: 1600, addFlow: 0,
 }
 
-type Print = { slot: number, user: string, amount: number }
+type Print = { user: string, amount: number }
 function tape() {
   return {
     prints: [] as Print[], reserve: 0, peak: 0, latest: 0, creatorSale: -Infinity,
@@ -45,12 +45,13 @@ export function strategy(overrides: Partial<typeof params> = {}): Bot {
       const { mint, user } = event
       let market = markets.get(mint)
       if (!market) markets.set(mint, market = tape())
+      if (market.latest !== slot) market.prints.length = 0
       market.latest = slot
       market.reserve = Number(event.real_quote_reserves) / sol
       market.peak = Math.max(market.peak, market.reserve)
       if (!event.is_buy && event.creator === user) market.creatorSale = slot
       const amount = Number(event.quote_amount) / sol * (event.is_buy ? 1 : -1)
-      market.prints.push({ slot, user, amount })
+      market.prints.push({ user, amount })
       if (market.prints.length > 128) market.prints.shift()
       active.add(mint)
     }
@@ -67,7 +68,7 @@ export function strategy(overrides: Partial<typeof params> = {}): Bot {
       } else if (!state.positions.has(fill.mint)) {
         if (market.qualified) completed.add(fill.mint)
         market.opened = 0
-        market.next = slot + (market.probe ? 0 : config.cooldown)
+        market.next = market.probe ? slot : Infinity
       } else market.trimmed = true
     }
     const busy = new Set<string>()
@@ -103,20 +104,23 @@ export function strategy(overrides: Partial<typeof params> = {}): Bot {
       const holding = state.positions.get(mint)
       const market = markets.get(mint)!
       if (busy.has(mint) || (!holding && !rooms) || slot < market.next) continue
-      const limit = Number(state.maxBuyLamports(mint)) / sol
+      const limit = Number(state.maxBuyLamports(mint) - 1n) / sol
       if (limit < 0.01 || cash < 0.011) continue
       const { prints, reserve } = market
-      while (prints.length && prints[0].slot < slot - config.window) prints.shift()
       const { inflow, outflow, breadth, largest } = pressure(prints)
-      const strong = reserve >= config.minimum && reserve <= config.maximum && breadth >= config.breadth
-        && inflow - outflow >= config.flow && inflow >= config.ratio * outflow && largest <= config.dominance * inflow
-        && slot - market.creatorSale > 100 && prints.at(-1)!.amount > 0
+      const age = slot - (state.curves.get(mint)!.created_slot ?? slot)
+      const draw = market.peak - reserve
+      const signal = draw >= config.dip && largest <= config.dominance * inflow
+      const strong = (holding ? inflow - outflow >= config.addFlow
+        : reserve >= config.minimum && reserve <= config.maximum && breadth >= config.breadth
+          && age <= config.maxAge && slot > market.creatorSale && signal)
+        && prints.at(-1)!.amount > 0
       if (holding && (!strong || market.trimmed || reserve < market.rung + config.step)) continue
       if (!strong && (!behind || completed.has(mint))) continue
       const target = strong ? equity * config.share * Math.min(1, Math.max(0, (equity / high - 0.58) * 4)) : 0.011
       const spend = Math.min(cash, limit, target - Number(holding?.cost_lamports ?? 0n) / sol)
       if (spend < 0.01) continue
-      orders.push({ side: 'buy', mint, quote_lamports: Math.floor(spend * sol), max_slippage_bps: 1600 })
+      orders.push({ side: 'buy', mint, quote_lamports: Math.floor(spend * sol), max_slippage_bps: config.slip })
       market.probe = !strong
       market.rung = reserve
       cash -= spend + 0.000105
